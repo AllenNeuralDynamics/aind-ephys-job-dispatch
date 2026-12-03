@@ -37,7 +37,7 @@ Parameters are read from a `params.json` file that must be in the root folder of
         "split_groups": true,
         "debug": false,
         "debug_duration": 30,
-        "skip_timestamps_check": false,
+        "timestamps_strategy": "reset",
         "multi_session": false,
         "min_recording_duration": -1
     }
@@ -49,7 +49,10 @@ Parameters are read from a `params.json` file that must be in the root folder of
 - `split_groups`: whether to process different groups separately. Default: true
 - `debug`: whether to run in DEBUG mode. Default: false
 - `debug_duration`: duration (s) of the clipped recording in debug mode. Only used if `debug` is true
-- `skip_timestamps_check`: skip the timestamps check. Default: false
+- `timestamps_strategy`: what to do with recordings whose timestamps fail the check (`skip` | `reset` | `drop`). Default: `reset`
+  - `skip`: do not check timestamps
+  - `reset`: if any stream of a session has faulty timestamps, reset the timestamps of all streams of that session, so times stay consistent across streams (`skip_times` is set in the job JSON so downstream steps reset them too)
+  - `drop`: do not write a job JSON for recordings with faulty timestamps
 - `multi_session`: whether the data folder includes multiple sessions. Default: false
 - `min_recording_duration`: recordings shorter than this (s) are skipped. Default: -1 (no minimum)
 - `nwb_files`: comma-separated paths to NWB files (only for `input="nwb"`). If not set, they are inferred from the data folder

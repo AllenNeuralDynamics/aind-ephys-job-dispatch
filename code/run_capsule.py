@@ -74,6 +74,36 @@ DEFAULT_ACCEPTED_NEGATIVE_DEVIATION_MS = 0.2  # we allow for small negative time
 DEFAULT_MAX_NUM_NEGATIVE_TIMESTAMPS = 10  # maximum number of negative timestamps allowed below the accepted deviation
 DEFAULT_ABS_MAX_TIMESTAMPS_DEVIATION_MS = 2  # absolute maximum deviation allowed for timestamps (also positive)
 DEFAULT_MAX_PERCENT_ZERO_TIMESTAMPS_DIFF = 0.02  # percent of zero timestamps diff allowes
+TIMESTAMPS_STRATEGIES = ("skip", "reset", "drop")
+
+
+def check_timestamps(
+    recording,
+    accepted_negative_deviation_ms=DEFAULT_ACCEPTED_NEGATIVE_DEVIATION_MS,
+    max_num_negative_timestamps=DEFAULT_MAX_NUM_NEGATIVE_TIMESTAMPS,
+    abs_max_timestamps_deviation_ms=DEFAULT_ABS_MAX_TIMESTAMPS_DEVIATION_MS,
+    max_percent_zero_timestamps_diff=DEFAULT_MAX_PERCENT_ZERO_TIMESTAMPS_DIFF,
+):
+    """Check that timestamps are (almost) monotonically increasing.
+
+    Returns a message describing the problem if timestamps are faulty, None otherwise.
+    """
+    for segment_index in range(recording.get_num_segments()):
+        times = recording.get_times(segment_index=segment_index)
+        times_diff_ms = np.diff(times) * 1000
+        # Check for negative timestamps
+        num_negative_times = np.sum(times_diff_ms < -accepted_negative_deviation_ms)
+        if num_negative_times > max_num_negative_timestamps:
+            return f"too many negative timestamps diffs below {accepted_negative_deviation_ms}: {num_negative_times}"
+        # Check for max timestamp gaps
+        max_time_diff_ms = np.max(np.abs(times_diff_ms))
+        if max_time_diff_ms > abs_max_timestamps_deviation_ms:
+            return f"too large time diff deviation: {max_time_diff_ms} ms"
+        # Check for 0 timestamps diff
+        num_zero_diffs = np.sum(times_diff_ms == 0)
+        if num_zero_diffs >= max_percent_zero_timestamps_diff * len(times_diff_ms):
+            return f"too many zero diffs: {num_zero_diffs}/{len(times_diff_ms)}"
+    return None
 
 
 data_folder = Path("../data")
@@ -98,7 +128,12 @@ def run() -> None:
     DEBUG_DURATION = job_dispatch_params.get("debug_duration")
     if DEBUG_DURATION is not None:
         DEBUG_DURATION = float(DEBUG_DURATION)
-    SKIP_TIMESTAMPS_CHECK = job_dispatch_params.get("skip_timestamps_check", False)
+    TIMESTAMPS_STRATEGY = job_dispatch_params.get("timestamps_strategy", "reset")
+    if job_dispatch_params.get("skip_timestamps_check", False):  # legacy parameter
+        TIMESTAMPS_STRATEGY = "skip"
+    assert TIMESTAMPS_STRATEGY in TIMESTAMPS_STRATEGIES, (
+        f"timestamps_strategy must be one of {TIMESTAMPS_STRATEGIES}, got {TIMESTAMPS_STRATEGY}"
+    )
     MULTI_SESSION = job_dispatch_params.get("multi_session", False)
     INPUT = job_dispatch_params.get("input")
     NWB_FILES = job_dispatch_params.get("nwb_files", None)
@@ -159,7 +194,7 @@ def run() -> None:
     logging.info(f"\tSPLIT GROUPS: {SPLIT_GROUPS}")
     logging.info(f"\tDEBUG: {DEBUG}")
     logging.info(f"\tDEBUG DURATION: {DEBUG_DURATION}")
-    logging.info(f"\tSKIP TIMESTAMPS CHECK: {SKIP_TIMESTAMPS_CHECK}")
+    logging.info(f"\tTIMESTAMPS STRATEGY: {TIMESTAMPS_STRATEGY}")
     logging.info(f"\tMULTI SESSION: {MULTI_SESSION}")
     logging.info(f"\tINPUT: {INPUT}")
     logging.info(f"\tMIN_RECORDING_DURATION: {MIN_RECORDING_DURATION}")
@@ -582,6 +617,30 @@ def run() -> None:
     if len(recording_dict) == 0:
         raise Exception("No recordings found to process after parsing the input folder!")
 
+    def check_times(rec):
+        return check_timestamps(
+            rec,
+            ACCEPTED_NEGATIVE_DEVIATION_MS,
+            MAX_NUM_NEGATIVE_TIMESTAMPS,
+            ABS_MAX_TIMESTAMPS_DEVIATION_MS,
+            MAX_PERCENT_ZERO_TIMESTAMPS_DIFF,
+        )
+
+    # with "reset", if any stream of a session has faulty timestamps, all streams of that session
+    # are reset, so that the output times are consistent across streams
+    sessions_to_reset = {}
+    if TIMESTAMPS_STRATEGY == "reset":
+        for (session_name, recording_name), rec_dict in recording_dict.items():
+            if session_name in sessions_to_reset:
+                continue
+            bad_times_msg = check_times(rec_dict["raw"])
+            if bad_times_msg is not None:
+                sessions_to_reset[session_name] = f"{recording_name}: {bad_times_msg}"
+                logging.warning(
+                    f"\tFaulty timestamps in {session_name}-{recording_name} ({bad_times_msg}): "
+                    f"resetting timestamps of all streams of {session_name}"
+                )
+
     # populate job dict list
     job_dict_list = []
     logging.info("Recording to be processed in parallel:")
@@ -617,36 +676,19 @@ def run() -> None:
                 recording_lfp = recordings_lfp[recording_index]
 
             # timestamps should be monotonically increasing, but we allow for small glitches
-            skip_times = False
-            skip_times_msg = ""
-            if not SKIP_TIMESTAMPS_CHECK:
-                for segment_index in range(recording.get_num_segments()):
-                    times = recording.get_times(segment_index=segment_index)
-                    times_diff_ms = np.diff(times) * 1000
-                    num_negative_times = np.sum(times_diff_ms < -ACCEPTED_NEGATIVE_DEVIATION_MS)
-
-                    # Check for negative timestamps
-                    if num_negative_times > MAX_NUM_NEGATIVE_TIMESTAMPS:
-                        skip_times_msg = (
-                            f"too many negative timestamps diffs below {ACCEPTED_NEGATIVE_DEVIATION_MS}: {num_negative_times}"
-                        )
-                        skip_times = True
-                        break
-                    # Check for max timestamp gaps
-                    max_time_diff_ms = np.max(np.abs(times_diff_ms))
-                    if max_time_diff_ms > ABS_MAX_TIMESTAMPS_DEVIATION_MS:
-                        skip_times_msg = f"too large time diff deviation: {max_time_diff_ms} ms"
-                        skip_times = True
-                        break
-                    # Check for 0 timestamps diff
-                    num_zero_diffs = np.sum(times_diff_ms == 0)
-                    if num_zero_diffs >= MAX_PERCENT_ZERO_TIMESTAMPS_DIFF * len(times_diff_ms):
-                        skip_times_msg = f"too many zero diffs: {num_zero_diffs}/{len(times_diff_ms)}"
-                        skip_times = True
-                        break
-
-            if skip_times:
+            bad_times_msg = None
+            if TIMESTAMPS_STRATEGY == "drop":
+                bad_times_msg = check_times(recording)
+                if bad_times_msg is not None:
+                    logging.warning(
+                        f"\tDropping recording {session_name}-{recording_name_segment}: {bad_times_msg}"
+                    )
+                    continue
+            elif session_name in sessions_to_reset:
+                bad_times_msg = sessions_to_reset[session_name]
                 recording.reset_times()
+                if HAS_LFP:
+                    recording_lfp.reset_times()
 
             if DEBUG:
                 if DEBUG_DURATION is None:
@@ -709,7 +751,9 @@ def run() -> None:
                         recursive=True,
                         relative_to=data_folder
                     ),
-                    skip_times=skip_times,
+                    # shortcut: downstream steps still reset times since SI drops times_kwargs on re-dump,
+                    # remove once SI preserves _time_info_modified in si.load
+                    skip_times=bad_times_msg is not None,
                     duration=duration,
                     input_folder=input_folder,
                     debug=DEBUG,
@@ -724,8 +768,8 @@ def run() -> None:
                     )
                     rec_str += f" (with LFP stream)"
                 logging.info(rec_str)
-                if skip_times:
-                    logging.info(f"\t\tResetting timestamps: {skip_times_msg}")
+                if bad_times_msg is not None:
+                    logging.info(f"\t\tResetting timestamps: {bad_times_msg}")
                 job_dict_list.append(job_dict)
 
     if not results_folder.is_dir():
