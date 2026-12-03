@@ -617,6 +617,30 @@ def run() -> None:
     if len(recording_dict) == 0:
         raise Exception("No recordings found to process after parsing the input folder!")
 
+    def check_times(rec):
+        return check_timestamps(
+            rec,
+            ACCEPTED_NEGATIVE_DEVIATION_MS,
+            MAX_NUM_NEGATIVE_TIMESTAMPS,
+            ABS_MAX_TIMESTAMPS_DEVIATION_MS,
+            MAX_PERCENT_ZERO_TIMESTAMPS_DIFF,
+        )
+
+    # with "reset", if any stream of a session has faulty timestamps, all streams of that session
+    # are reset, so that the output times are consistent across streams
+    sessions_to_reset = {}
+    if TIMESTAMPS_STRATEGY == "reset":
+        for (session_name, recording_name), rec_dict in recording_dict.items():
+            if session_name in sessions_to_reset:
+                continue
+            bad_times_msg = check_times(rec_dict["raw"])
+            if bad_times_msg is not None:
+                sessions_to_reset[session_name] = f"{recording_name}: {bad_times_msg}"
+                logging.warning(
+                    f"\tFaulty timestamps in {session_name}-{recording_name} ({bad_times_msg}): "
+                    f"resetting timestamps of all streams of {session_name}"
+                )
+
     # populate job dict list
     job_dict_list = []
     logging.info("Recording to be processed in parallel:")
@@ -653,20 +677,15 @@ def run() -> None:
 
             # timestamps should be monotonically increasing, but we allow for small glitches
             bad_times_msg = None
-            if TIMESTAMPS_STRATEGY != "skip":
-                bad_times_msg = check_timestamps(
-                    recording,
-                    ACCEPTED_NEGATIVE_DEVIATION_MS,
-                    MAX_NUM_NEGATIVE_TIMESTAMPS,
-                    ABS_MAX_TIMESTAMPS_DEVIATION_MS,
-                    MAX_PERCENT_ZERO_TIMESTAMPS_DIFF,
-                )
-            if bad_times_msg is not None:
-                if TIMESTAMPS_STRATEGY == "drop":
+            if TIMESTAMPS_STRATEGY == "drop":
+                bad_times_msg = check_times(recording)
+                if bad_times_msg is not None:
                     logging.warning(
                         f"\tDropping recording {session_name}-{recording_name_segment}: {bad_times_msg}"
                     )
                     continue
+            elif session_name in sessions_to_reset:
+                bad_times_msg = sessions_to_reset[session_name]
                 recording.reset_times()
                 if HAS_LFP:
                     recording_lfp.reset_times()

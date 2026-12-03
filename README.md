@@ -51,7 +51,7 @@ Parameters are read from a `params.json` file that must be in the root folder of
 - `debug_duration`: duration (s) of the clipped recording in debug mode. Only used if `debug` is true
 - `timestamps_strategy`: what to do with recordings whose timestamps fail the check (`skip` | `reset` | `drop`). Default: `reset`
   - `skip`: do not check timestamps
-  - `reset`: reset the faulty timestamps (`skip_times` is set in the job JSON so downstream steps reset them too)
+  - `reset`: if any stream of a session has faulty timestamps, reset the timestamps of all streams of that session, so times stay consistent across streams (`skip_times` is set in the job JSON so downstream steps reset them too)
   - `drop`: do not write a job JSON for recordings with faulty timestamps
 - `multi_session`: whether the data folder includes multiple sessions. Default: false
 - `min_recording_duration`: recordings shorter than this (s) are skipped. Default: -1 (no minimum)
